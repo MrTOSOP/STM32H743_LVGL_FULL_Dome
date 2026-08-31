@@ -1,0 +1,38 @@
+﻿# Keil / MDK build outputs
+MDK-ARM/Objects/
+MDK-ARM/Listings/
+
+*.o
+*.obj
+*.d
+*.dep
+*.crf
+*.htm
+*.html
+*.lnp
+*.lst
+*.map
+*.axf
+*.elf
+*.hex
+*.bin
+
+# Keil user/debug state
+*.uvguix.*
+*.uvoptx.bak
+*.scvd
+*.dbgconf
+*.build_log.htm
+
+# CubeMX temporary/generated backup
+*.ioc.bak
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Python cache
+__pycache__/
+*.pyc

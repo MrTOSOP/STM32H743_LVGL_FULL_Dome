@@ -1,0 +1,275 @@
+#! armclang -E --target=arm-arm-none-eabi -mcpu=cortex-m7 -xc
+/* ============================================================================
+ * 文件：STM32H743XIH6_FK743.sct
+ * 作用：Keil/ArmClang 分散加载链接脚本（内存放置规则）。
+ *
+ * 【先理解一个最重要的概念】
+ * MPU 和分散加载脚本解决的是两件不同的事：
+ *
+ *   .ioc / MPU：告诉 Cortex-M7 “某个物理地址具有什么访问/缓存属性”；
+ *   .sct       ：告诉链接器“某个代码或变量应该被放到哪个物理地址”。
+ *
+ * 二者必须配套。例如把变量链接到 0xC1C00000，但 MPU 却把那里设成可缓存，
+ * DMA 共享就可能出现一致性问题；反过来 MPU 配了 4 MiB NC 区，但分散加载脚本从不把
+ * DMA 缓冲区放进去，则这块区域不会被普通段自动利用。
+ *
+ * 本工程的硬件配置源仍是 STM32H743XIH_fixed.ioc。分散加载脚本不是用来“代替 MPU”
+ * 的，而是与 .ioc 中 MPU 规划保持一致。修改任一侧时必须人工在 CubeMX/Keil 中同步复核。
+ *
+ * ----------------------------------------------------------------------------
+ * 当前总体内存策略
+ * ----------------------------------------------------------------------------
+ *
+ *  0x00000000  ITCM 64 KiB
+ *              - CPU 紧耦合，适合极热点代码；
+ *              - DMA1/2 不可达，MDMA 可访问；
+ *              - 只有显式 .itcm_text 才放这里。
+ *
+ *  0x08000000  Flash 2 MiB
+ *              - 向量表、启动代码、普通代码、const 默认放这里。
+ *
+ *  0x20000000  DTCM 128 KiB
+ *              - 仅保留启动文件的 STACK/HEAP 与显式 .dtcm；
+ *              - CPU 延迟最低，适合栈和极热点小工作集；
+ *              - DMA1/2 不能访问。
+ *
+ *  0x24000000  AXI SRAM 512 KiB
+ *              - 普通未显式分段的 RW/ZI 默认放这里；
+ *              - 避免 128 KiB DTCM 被 LVGL/HAL/应用普通 .bss 挤爆；
+ *              - 显式 .axisram 对象也进入这里。
+ *
+ *  0x30000000  SRAM1 128 KiB
+ *  0x30020000  SRAM2 128 KiB
+ *  0x30040000  SRAM3  32 KiB
+ *              - D2 SRAM；显式 .sram1/.sram2/.sram3 使用；
+ *              - 主 Keil Target 定义 DATA_IN_D2_SRAM，使用 CMSIS 标准 SystemInit() 路径，
+ *                这样 C 运行库在 main() 前初始化这些段时 SRAM 时钟已打开。
+ *
+ *  0x38000000  SRAM4 64 KiB
+ *              - D3 SRAM；.ioc 的 MPU 把整块设成不可缓存；
+ *              - 推荐作为 BDMA 缓冲区，因为 BDMA 不能直接访问 FMC SDRAM。
+ *
+ *  0xC0000000  外部 W9825G6KH SDRAM 32 MiB
+ *              ├─ 低  8 MiB：0xC0000000~0xC07FFFFF，LVGL DMA2D 直写缓存
+ *              │            .bss.sdram_wt / MEM_SDRAM_WT
+ *              │            LVGL 双绘制缓冲区、内置堆、扩展堆/图层
+ *              ├─ 中 20 MiB：0xC0800000~0xC1BFFFFF，回写缓存运行时
+ *              │            .bss.sdram / MEM_SDRAM_CACHED
+ *              │            LCD 帧缓冲区、DSP/算法容量型大数组等
+ *              └─ 高  4 MiB：0xC1C00000~0xC1FFFFFF，不可缓存 DMA 池
+ *                           .bss.sdram_nc / MEM_SDRAM_DMA
+ *                           UART/Camera 等长期 DMA 共享缓冲区
+ *
+ * ----------------------------------------------------------------------------
+ * 为什么 SDRAM 执行区域必须写 UNINIT
+ * ----------------------------------------------------------------------------
+ * Keil 的 C 运行库 (__main) 在进入 main() 以前，会初始化普通 RW/ZI 段：
+ * 拷贝带初值 .data、清零 .bss。可是 FMC SDRAM 是进入 main() 后才初始化。如果这里
+ * 不使用 UNINIT，启动代码可能在 FMC 尚未工作时就访问 0xC0000000，导致 BusFault。
+ *
+ * UNINIT 的含义不是“链接器不管理”，而是：
+ *   1. 链接器仍会给对象分配确定地址；
+ *   2. C 运行库不在启动阶段拷贝/清零；
+ *   3. 静态 SDRAM 对象不能依赖 C 语言的自动零初始化；
+ *   4. 需要清零/初值时，必须在 MX_FMC_Init() 之后由软件显式完成。
+ *
+ * 正确示例：
+ *
+ *   static uint16_t frame[240 * 240] MEM_SDRAM_CACHED;
+ *
+ *   int main(void)
+ *   {
+ *       ...
+ *       MX_FMC_Init();
+ *       memset(frame, 0, sizeof(frame));   // 现在访问 SDRAM 才安全
+ *       ...
+ *   }
+ *
+ * 错误思路：
+ *
+ *   static uint32_t table[1024] MEM_SDRAM_CACHED = {1,2,3};
+ *
+ * 因为该段是 UNINIT，这种 C 初始化器的语义与链接策略冲突。需要固定初值时，
+ * 应把模板留在 Flash/const 中，FMC 初始化后再拷贝到 SDRAM。
+ *
+ * ----------------------------------------------------------------------------
+ * 如何给变量选择内存 —— 推荐只用 bsp_memory.h 的宏，不手写段名称字符串
+ * ----------------------------------------------------------------------------
+ *
+ * 普通大数组 / 帧缓冲区：
+ *   static float work[100000] MEM_SDRAM_CACHED;
+ *
+ * DMA1/2 / MDMA 共享缓冲区（免缓存维护）：
+ *   static uint8_t rx[8192] MEM_SDRAM_DMA;
+ *
+ * BDMA 缓冲区：
+ *   static uint16_t adc3[2048] MEM_BDMA_BUFFER;
+ *
+ * 内部 AXI SRAM：
+ *   static uint8_t fast[4096] MEM_AXISRAM;
+ *
+ * D2 SRAM1：
+ *   static uint8_t d2[4096] MEM_SRAM1;
+ *
+ * 热点函数放 ITCM：
+ *   MEM_ITCM_CODE void HotKernel(void) { ... }
+ *
+ * 注意：段宏只负责“链接位置”。对可缓存 RAM 做 DMA 时，仍必须遵守
+ * bsp_memory.h 里的缓存清理/失效（Clean/Invalidate）规则；对 DMA 主设备还必须检查其总线可达性。
+ *
+ * ----------------------------------------------------------------------------
+ * 修改本文件时的硬规则
+ * ----------------------------------------------------------------------------
+ * 1. 修改 SDRAM 分界地址时，同时修改 .ioc MPU、bsp_memory.h 与本分散加载脚本；
+ * 2. 不要让两个执行区域物理重叠；
+ * 3. SDRAM 继续保持 UNINIT，除非启动架构发生根本改变；
+ * 4. 普通 RW/ZI 默认放 AXI SRAM；真正需要 DTCM 的对象必须显式使用 .dtcm；
+ * 5. 栈/堆仍由 startup_stm32h743xx.s 定义，并通过 STACK/HEAP 输入段固定落入 RW_DTCM。
+ * ============================================================================ */
+
+#define FLASH_BASE      0x08000000
+#define FLASH_SIZE      0x00200000   /* 2 MiB 内部 Flash。 */
+
+#define ITCM_BASE       0x00000000
+#define ITCM_SIZE       0x00010000   /* 64 KiB：CPU 紧耦合；DMA1/2 不可达，MDMA 可达。 */
+
+#define DTCM_BASE       0x20000000
+#define DTCM_SIZE       0x00020000   /* 128 KiB：STACK/HEAP + 显式 .dtcm。 */
+
+#define AXISRAM_BASE    0x24000000
+#define AXISRAM_SIZE    0x00080000   /* 512 KiB：普通 RW/ZI 默认区 + 显式 .axisram。 */
+
+#define SRAM1_BASE      0x30000000
+#define SRAM1_SIZE      0x00020000   /* 128 KiB：D2 域 SRAM1。 */
+#define SRAM2_BASE      0x30020000
+#define SRAM2_SIZE      0x00020000   /* 128 KiB：D2 域 SRAM2。 */
+#define SRAM3_BASE      0x30040000
+#define SRAM3_SIZE      0x00008000   /*  32 KiB：D2 域 SRAM3。 */
+
+#define SRAM4_BASE      0x38000000
+#define SRAM4_SIZE      0x00010000   /* 64 KiB：D3 SRAM4，本工程 MPU=NC，供 BDMA。 */
+
+#define SDRAM_WT_BASE   0xC0000000
+#define SDRAM_WT_SIZE   0x00800000   /* 8 MiB LVGL/DMA2D 直写缓存 SDRAM。 */
+#define SDRAM_CA_BASE   0xC0800000
+#define SDRAM_CA_SIZE   0x01400000   /* 20 MiB 回写缓存运行时 SDRAM。 */
+#define SDRAM_NC_BASE   0xC1C00000
+#define SDRAM_NC_SIZE   0x00400000   /* 4 MiB 不可缓存 DMA/运行时 SDRAM。 */
+
+/* ========================================================================== */
+/* 装载区域：最终镜像装载在内部 Flash。                                    */
+/* ========================================================================== */
+LR_FLASH FLASH_BASE FLASH_SIZE
+{
+  /* ------------------------------------------------------------------------
+   * ER_FLASH：向量表、启动代码、普通代码、常量/只读数据。
+   *
+   * RESET +First 强制复位向量/向量表在镜像最前面；InRoot$$Sections 是 Arm C
+   * 运行库需要的根段；.ANY(+RO) 收集其余代码和只读常量。
+   * ---------------------------------------------------------------------- */
+  ER_FLASH FLASH_BASE FLASH_SIZE
+  {
+    *.o (RESET, +First)
+    *(InRoot$$Sections)
+    .ANY (+RO)
+  }
+
+  /* ------------------------------------------------------------------------
+   * RW_ITCM：显式热点代码。
+   * .itcm_text 没有对象时本区占用为 0；有对象时链接器会生成对应装载映像，
+   * 启动阶段由分散加载过程将代码从 Flash 拷到 ITCM 后执行。
+   *
+   * 示例：MEM_ITCM_CODE void FirInnerLoop(void) { ... }
+   * ---------------------------------------------------------------------- */
+  RW_ITCM ITCM_BASE ITCM_SIZE
+  {
+    *(.itcm_text)
+  }
+
+  /* ------------------------------------------------------------------------
+   * RW_DTCM：只保留主栈、C 堆和显式热点 DTCM 对象。
+   *
+   * startup_stm32h743xx.s 的 STACK/HEAP 输入段被明确选中，因此不会再被
+   * 后面的 .ANY(+RW +ZI) 抢到 AXI SRAM。这样 DTCM 的 128 KiB 不再承担普通 .bss，
+   * 同时 FaultDiag 继续可以通过 STACK$$Base/Limit 监测真实 MSP 区域。
+   * ---------------------------------------------------------------------- */
+  RW_DTCM DTCM_BASE DTCM_SIZE
+  {
+    *(STACK)
+    *(HEAP)
+    *(.dtcm)
+  }
+
+  /* ------------------------------------------------------------------------
+   * RW_AXISRAM：普通内部 RW/ZI 默认区。
+   *
+   * 所有没有专用段的 .data/.bss/HAL 句柄/LVGL 小状态最终由 .ANY 放这里。
+   * 512 KiB AXI SRAM 比 DTCM 更适合作为通用内部 RAM，也能从根本上消除本次
+   * L6406E（约 0x24904 字节普通 RW/ZI 无法塞进 128 KiB DTCM）。
+   * 显式 .axisram 对象同样放在本区。
+   * ---------------------------------------------------------------------- */
+  RW_AXISRAM AXISRAM_BASE AXISRAM_SIZE
+  {
+    *(.axisram)
+    .ANY (+RW +ZI)
+  }
+
+  /* ------------------------------------------------------------------------
+   * D2 SRAM1/2/3：显式段。
+   * DATA_IN_D2_SRAM 会在 SystemInit() 中提前打开 D2 SRAM 时钟，因此这些执行区域
+   * 可以安全使用普通 C 运行库初始化（这里没有 UNINIT）。
+   * ---------------------------------------------------------------------- */
+  RW_SRAM1 SRAM1_BASE SRAM1_SIZE { *(.sram1) }
+  RW_SRAM2 SRAM2_BASE SRAM2_SIZE { *(.sram2) }
+  RW_SRAM3 SRAM3_BASE SRAM3_SIZE { *(.sram3) }
+
+  /* ------------------------------------------------------------------------
+   * SRAM4：D3 域，当前 .ioc MPU 将完整 64 KiB 标成不可缓存。
+   * 推荐通过 MEM_BDMA_BUFFER 放置 BDMA 落地/暂存缓冲区。
+   * ---------------------------------------------------------------------- */
+  RW_SRAM4 SRAM4_BASE SRAM4_SIZE
+  {
+    *(.sram4)
+  }
+
+  /* ------------------------------------------------------------------------
+   * 8 MiB LVGL/DMA2D 直写缓存 SDRAM。
+   * - .ioc Region3 以更高 MPU 区域编号覆盖 Region0 的低 8 MiB；
+   * - `Normal`（普通内存）、`Cacheable WT`（可缓存直写）、`non-bufferable`（不可缓冲）、`non-shareable`（不可共享）、`XN`（禁止执行）；
+   * - LVGL 原生 DMA2D 会局部写绘制/图层缓冲区并随后执行缓存失效。WT 保证 CPU 写入
+   *   不留下脏缓存行，避免局部缓存失效丢掉邻近软件绘制像素；
+   * - UNINIT：FMC 初始化后由 LVGL/TLSF 自行建立内容。
+   * ---------------------------------------------------------------------- */
+  RW_SDRAM_WT SDRAM_WT_BASE UNINIT SDRAM_WT_SIZE
+  {
+    *(.bss.sdram_wt)
+
+    /* LVGL 9.5 内置分配器的静态 work_mem_int 也必须位于同一 WT 区，因为动态
+     * 图层缓冲区/对象可能来自内置/扩展内存池任一池。 */
+    *(.bss.lv_mem_init.work_mem_int*)
+  }
+
+  /* ------------------------------------------------------------------------
+   * 20 MiB 普通回写缓存 SDRAM。
+   * - 保持高吞吐容量默认策略；LCD 帧缓冲区、DSP/算法大数组继续在这里；
+   * - 对 DMA 使用者仍必须在明确所有权交接点做缓存清理/失效（Clean/Invalidate）。
+   * ---------------------------------------------------------------------- */
+  RW_SDRAM SDRAM_CA_BASE UNINIT SDRAM_CA_SIZE
+  {
+    *(.bss.sdram)
+  }
+
+  /* ------------------------------------------------------------------------
+   * 顶部 4 MiB 不可缓存 SDRAM DMA 池。
+   * - MPU 属性为 `NC/NB/Shareable`（不可缓存/不可缓冲/可共享）；
+   * - DMA1/2、MDMA 可直接访问；
+   * - UART 环形缓冲、TX 暂存区、RX DMA 落地区、LCD 命令/窗口缓冲区使用这里；
+   * - 因为 CPU 不缓存该区，典型 DMA 所有权交接不需要缓存清理/失效（Clean/Invalidate）。
+   *
+   * 示例：static uint8_t rx[2048] MEM_SDRAM_DMA;
+   * ---------------------------------------------------------------------- */
+  RW_SDRAM_NC SDRAM_NC_BASE UNINIT SDRAM_NC_SIZE
+  {
+    *(.bss.sdram_nc)
+  }
+}
